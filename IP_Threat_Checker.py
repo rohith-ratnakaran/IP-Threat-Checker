@@ -1,11 +1,12 @@
 import os
 import sys
+import ipaddress
 import requests
 
 TIMEOUT = 10
 
 
-def abuseipdb(ip):
+def check_abuseipdb(ip):
     key = os.getenv("ABUSEIPDB_KEY")
     if not key:
         return None
@@ -16,11 +17,15 @@ def abuseipdb(ip):
         timeout=TIMEOUT,
     )
     r.raise_for_status()
-    score = r.json()["data"]["abuseConfidenceScore"]
-    return {"detail": f"abuse confidence {score}%", "bad": score >= 50}
+    d = r.json()["data"]
+    score = d["abuseConfidenceScore"]
+    return {
+        "bad": score >= 50,
+        "info": f"abuse score {score}%, {d['totalReports']} reports, country {d.get('countryCode')}",
+    }
 
 
-def virustotal(ip):
+def check_virustotal(ip):
     key = os.getenv("VT_KEY")
     if not key:
         return None
@@ -32,10 +37,11 @@ def virustotal(ip):
     r.raise_for_status()
     stats = r.json()["data"]["attributes"]["last_analysis_stats"]
     mal = stats.get("malicious", 0)
-    return {"detail": f"{mal} engines flagged malicious", "bad": mal >= 3}
+    sus = stats.get("suspicious", 0)
+    return {"bad": mal > 0, "info": f"{mal} malicious, {sus} suspicious engines"}
 
 
-def otx(ip):
+def check_otx(ip):
     key = os.getenv("OTX_KEY")
     if not key:
         return None
@@ -46,76 +52,97 @@ def otx(ip):
     )
     r.raise_for_status()
     pulses = r.json().get("pulse_info", {}).get("count", 0)
-    return {"detail": f"appears in {pulses} threat pulses", "bad": pulses >= 3}
+    return {"bad": pulses > 0, "info": f"found in {pulses} threat pulses"}
 
 
-def greynoise(ip):
-    key = os.getenv("GREYNOISE_KEY")
-    headers = {"key": key} if key else {}
+def check_crowdsec(ip):
+    key = os.getenv("CROWDSEC_KEY")
+    if not key:
+        return None
     r = requests.get(
-        f"https://api.greynoise.io/v3/community/{ip}",
-        headers=headers,
+        f"https://cti.api.crowdsec.net/v2/smoke/{ip}",
+        headers={"x-api-key": key},
         timeout=TIMEOUT,
     )
     if r.status_code == 404:
-        return {"detail": "not seen scanning the internet", "bad": False}
+        return {"bad": False, "info": "IP not known to CrowdSec"}
     r.raise_for_status()
-    data = r.json()
-    cls = data.get("classification", "unknown")
-    return {"detail": f"classification {cls}", "bad": cls == "malicious"}
+    rep = r.json().get("reputation", "unknown")
+    return {"bad": rep in ("malicious", "suspicious"), "info": f"reputation {rep}"}
 
 
-def internetdb(ip):
-    r = requests.get(f"https://internetdb.shodan.io/{ip}", timeout=TIMEOUT)
+def check_pulsedive(ip):
+    key = os.getenv("PULSEDIVE_KEY")
+    if not key:
+        return None
+    r = requests.get(
+        "https://pulsedive.com/api/info.php",
+        params={"indicator": ip, "key": key},
+        timeout=TIMEOUT,
+    )
     if r.status_code == 404:
-        return {"detail": "no exposed data found", "bad": False}
+        return {"bad": False, "info": "IP not known to Pulsedive"}
     r.raise_for_status()
-    data = r.json()
-    ports = data.get("ports", [])
-    vulns = data.get("vulns", [])
-    return {
-        "detail": f"open ports {ports}, known vulns {len(vulns)}",
-        "bad": len(vulns) > 0,
-    }
+    risk = r.json().get("risk", "unknown")
+    return {"bad": risk in ("medium", "high", "critical"), "info": f"risk level {risk}"}
 
 
 SOURCES = {
-    "AbuseIPDB": abuseipdb,
-    "VirusTotal": virustotal,
-    "AlienVault OTX": otx,
-    "GreyNoise": greynoise,
-    "Shodan InternetDB": internetdb,
+    "AbuseIPDB": check_abuseipdb,
+    "VirusTotal": check_virustotal,
+    "AlienVault OTX": check_otx,
+    "CrowdSec": check_crowdsec,
+    "Pulsedive": check_pulsedive,
+}
+
+KEY_HELP = {
+    "AbuseIPDB": "Get a free key at abuseipdb.com (Account > API), then set ABUSEIPDB_KEY.",
+    "VirusTotal": "Get a free key at virustotal.com (Profile > API key), then set VT_KEY.",
+    "AlienVault OTX": "Get a free key at otx.alienvault.com (Settings), then set OTX_KEY.",
+    "CrowdSec": "Get a free key at app.crowdsec.net (CTI API keys), then set CROWDSEC_KEY.",
+    "Pulsedive": "Get a free key at pulsedive.com (Account), then set PULSEDIVE_KEY.",
 }
 
 
 def main():
     ip = sys.argv[1] if len(sys.argv) > 1 else input("Enter an IP address: ").strip()
-    checked = 0
-    flagged = 0
-    print(f"\nChecking {ip}\n" + "-" * 40)
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        print("That is not a valid IP address.")
+        return
+
+    print(f"\nChecking {ip} against {len(SOURCES)} threat intelligence sources:")
+    print(", ".join(SOURCES.keys()))
+    print("Please wait...\n")
+
+    flagged, checked = 0, 0
+    print(f"Results for {ip}\n" + "-" * 40)
     for name, func in SOURCES.items():
         try:
-            result = func(ip)
-        except Exception as e:
+            res = func(ip)
+        except requests.RequestException as e:
             print(f"{name}: error ({e})")
             continue
-        if result is None:
-            print(f"{name}: skipped (no API key)")
+        if res is None:
+            print(f"{name}: skipped, no API key found.")
+            print(f"    -> {KEY_HELP[name]}")
+            print("    -> Or paste your key into the os.getenv line of this source's function (local copy only).")
             continue
         checked += 1
-        flagged += result["bad"]
-        mark = "BAD" if result["bad"] else "ok"
-        print(f"{name}: [{mark}] {result['detail']}")
+        flagged += res["bad"]
+        mark = "BAD " if res["bad"] else "OK  "
+        print(f"{name}: [{mark}] {res['info']}")
+
     print("-" * 40)
     if checked == 0:
-        verdict = "NO DATA"
+        print("No sources were checked. Add at least one API key.")
     elif flagged == 0:
-        verdict = "CLEAN"
+        print(f"Verdict: looks clean (0 of {checked} sources flagged it)")
     elif flagged == 1:
-        verdict = "SUSPICIOUS"
+        print(f"Verdict: SUSPICIOUS (1 of {checked} sources flagged it)")
     else:
-        verdict = "MALICIOUS"
-    print(f"Verdict: {verdict} ({flagged} of {checked} sources flagged it)")
+        print(f"Verdict: MALICIOUS ({flagged} of {checked} sources flagged it)")
 
 
 if __name__ == "__main__":
